@@ -13416,6 +13416,8 @@ mod tests {
                 let dest = if writing { ir::Reg::V(7) } else { ir::Reg::S(7) };
                 let lane = if writing && wave64 { 49 } else { 17 };
                 l.wave_base = Some(l.s.m.i32(lane & !(host - 1)));
+                // In this fully active wave the prefix rank is its physical lane.
+                l.wave_rank = Some(l.lane_index());
                 for &(r, v) in &inst.reads {
                     let x = match r {
                         ir::Reg::S(1) => l.s.m.i32(99),
