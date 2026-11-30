@@ -229,6 +229,32 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Specialize a lane predicate. The column read by any shuffle in this
+    /// oracle holds the physical lane number in each lane.
+    #[cfg(test)]
+    pub(crate) fn lane_predicate(mut self, entry: usize, guard: V, lane: u32) -> bool {
+        let (k, zero) = (self.i32(lane), self.i32(0));
+        for inst in &mut self.insts {
+            if let Op::Call(f, args) = &inst.op {
+                let v = match self.funcs[*f as usize].name.as_str() {
+                    "dx.op.waveGetLaneIndex" => k,
+                    "dx.op.waveReadLaneAt.i32" => args[2],
+                    _ => continue,
+                };
+                inst.op = Op::Bin(Bin::Add, v, zero);
+            }
+        }
+        let (yes, no) = (self.new_block(), self.new_block());
+        self.terminate(entry, Term::CondBr(guard, yes, no));
+        self.terminate(yes, Term::Ret);
+        self.terminate(no, Term::Ret);
+        self.optimise(opt::FOLD);
+        match self.blocks[entry].term {
+            Some(Term::Br(b)) => b == yes,
+            other => panic!("lane predicate did not fold: {other:?}"),
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
