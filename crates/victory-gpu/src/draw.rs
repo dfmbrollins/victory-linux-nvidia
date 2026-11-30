@@ -3152,8 +3152,11 @@ impl State {
             // may fill the texture's memory itself only afterwards, with
             // no descriptor write and nothing from the runtime to tell of
             // it. The host copy then kept what the memory held at the
-            // first look for the rest of the run. The look reads 48 KiB;
-            // only a changed texture is uploaded again.
+            // first look for the rest of the run. The look reads the
+            // texture's memory and compares it with what the host copy was
+            // filled from (`crate::texture::as_filled`); only a changed
+            // texture is uploaded again. A host copy whose upload has not
+            // been submitted yet is asked about at the next look.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
             // One found changed by such a look is looked at in the next frame
             // again: the textures left that change unnoticed are ones the
@@ -3161,29 +3164,46 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+            if let Some((looks, uploaded)) = host.texture_slot_checked(index) {
+                // The texture the slot's record names, and the first level
+                // its view shows, as the upload below takes them.
+                let view = heap.handle(index).and_then(crate::descriptor::view);
+                let looked = view.as_ref().and_then(|view| {
+                    let placed = crate::descriptor::host::placed_texture(view);
+                    match (placed.as_ref().unwrap_or(view), view) {
+                        (&View::Shader(texture, _), View::Placed(_, _, desc)) if placed.is_some() => {
+                            Some((texture as This, crate::resource::first_mip(desc)))
+                        }
+                        (&View::Shader(texture, _), _) => Some((texture as This, 0)),
+                        _ => None,
+                    }
+                });
+                let filled = looked.and_then(|(texture, first)| crate::texture::as_filled(texture, first));
+                if filled == Some(true) {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
-                        }
+                        Some(wait) => host.texture_slot_recheck(index, write, frame + wait, looks + 1, uploaded),
                         None => host.texture_slot_done(index, write, None),
                     }
+                    continue;
+                }
+                if filled.is_none() && looks == 0 {
+                    // A recorded upload need not have been submitted. Give it one frame;
+                    // an unknown digest is not proof that its contents stayed the same.
+                    host.texture_slot_recheck(index, write, frame + 1, 1, uploaded);
                     continue;
                 }
                 if recheck_soon() {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                if (n < 200 || n.is_multiple_of(1000))
+                    && let Some((texture, first)) = looked
+                    && let Some((at, len)) = crate::texture::title_span(texture, first)
+                {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
-                    let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
-                        View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
-                        _ => 0,
-                    });
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),
@@ -3394,13 +3414,10 @@ impl State {
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                match memory {
-                    Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
-                    }
-                    None => host.texture_slot_done(index, write, again),
+                if again.is_none() && heap_recheck() {
+                    host.texture_slot_recheck(index, write, frame + again_in, 0, frame);
+                } else {
+                    host.texture_slot_done(index, write, again);
                 }
                 continue;
             }
@@ -3511,11 +3528,6 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            let memory = if again.is_none() && heap_recheck() {
-                crate::texture::staged_memory(resource)
-            } else {
-                None
-            };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
@@ -3526,13 +3538,11 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            match memory {
-                // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
-                }
-                None => host.texture_slot_done(index, write, again),
+            // Whole and uploaded: looked at again (see above).
+            if again.is_none() && heap_recheck() {
+                host.texture_slot_recheck(index, write, frame + again_in, 0, frame);
+            } else {
+                host.texture_slot_done(index, write, again);
             }
         }
         if sync.is_none() && baking && served {
