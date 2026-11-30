@@ -73,11 +73,8 @@ pub(crate) fn probe_level() -> u8 {
 /// reserved, which the host refuses, and what a view shows changes when
 /// the title maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// Legacy private windows and buffers do not declare their writes to the flight
+/// tracker. With asynchronous submissions they must use ordinary copies.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -130,11 +127,15 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+fn allows_private(level: u8, window: bool, late: bool) -> bool {
+    !late && level >= if window { 1 } else { 2 }
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
+    if !allows_private(level(), window, crate::host::late()) {
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -1521,6 +1522,19 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_flight_tests {
+    #[test]
+    fn private_windows_and_buffers_require_synchronous_submissions() {
+        for level in [0, 1, 2, 3] {
+            for window in [false, true] {
+                assert!(!super::allows_private(level, window, true));
+                assert_eq!(super::allows_private(level, window, false), level >= if window { 1 } else { 2 });
+            }
         }
     }
 }
