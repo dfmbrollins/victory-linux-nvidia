@@ -1,0 +1,996 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3a64d0c..7a8b206 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -43,6 +43,10 @@
+ #ifdef HAVE_SYS_SYSCALL_H
+ # include <sys/syscall.h>
+ #endif
++#if defined(__linux__) && defined(__x86_64__) && defined(HAVE_SYS_SYSCALL_H)
++# include <linux/futex.h>
++# define HAVE_FAST_WATCH
++#endif
+ #ifdef HAVE_SYS_SYSCTL_H
+ # include <sys/sysctl.h>
+ #endif
+@@ -372,6 +376,261 @@ static void *preload_reserve_start;
+ static void *preload_reserve_end;
+ static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
+ static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
++static size_t write_watch_window;  /* aligned bytes a write watch fault opens (WINE_WRITE_WATCH_WINDOW_KB) */
++/* NtGetWriteWatch: the range is about to be written by the caller (see there) */
++#define WINE_WRITE_WATCH_FLAG_OPEN 0x80000000
++static unsigned int virtual_mutex_spin;  /* tries for virtual_mutex before sleeping for it (WINE_VIRTUAL_MUTEX_SPIN) */
++
++/* WINE_VIRTUAL_FAST_WATCH, a sum of: */
++#define FAST_WATCH_SCAN    1  /* write watches are read a word of pages at a time and reset only where open */
++#define FAST_WATCH_FAULT   2  /* an access fault that is the application's to handle takes no lock */
++#define FAST_WATCH_SHARED  4  /* queries and looks at write watches run beside each other, without the mutex */
++#define FAST_WATCH_STRIPES 8  /* so do changes of protections, resets of write watches and watch faults (with 4) */
++/* software write watches are read and reset where they are open, as long as the kernel follows the bytes */
++#define FAST_WATCH_NARROW  (FAST_WATCH_SCAN | FAST_WATCH_SHARED | FAST_WATCH_STRIPES)
++static unsigned int fast_watch;
++
++#ifdef HAVE_FAST_WATCH
++
++/***********************************************************************
++ * Shared sections (WINE_VIRTUAL_FAST_WATCH & 4) and stripes (& 8)
++ *
++ * virtual_mutex keeps everything in this file: the tree of views, the protection byte of each
++ * page, and the kernel's protections, which follow the bytes. A game that guards and watches its
++ * memory takes it hundreds of times a frame from all its threads, for calls that touch a few
++ * pages of one view each, and waits for it much longer than the calls take.
++ *
++ * A shared section is the mutex shared by many: any number of threads are inside at once, and
++ * nothing in one may change the tree of views or a view (base, size, kind). A holder of
++ * virtual_mutex itself (every section that is not written for sharing) first closes the shared
++ * sections and waits for the threads inside to leave, so it still has everything to itself.
++ *
++ * With FAST_WATCH_SHARED alone a shared section only reads: a query, a look at write watches.
++ * It makes no system call but the signal mask's, so the wait for the threads inside is short.
++ *
++ * With FAST_WATCH_STRIPES a shared section may also change the protection bytes of pages and
++ * the kernel's protection of them, as the holder of the pages' stripes: the address space is cut
++ * in 2 MiB stripes, each with a lock from a table. A section takes the locks of all stripes of
++ * its range in rising order of their place in the table and holds no more than STRIPE_MAX; a
++ * larger range is left to the mutex. Such a section stays inside for its mprotect call: calls
++ * that change protections no longer wait for each other outside the kernel, and a holder of the
++ * mutex (an allocation, a mapping) waits for all of them.
++ *
++ * So: a byte or a protection is changed either under virtual_mutex with no thread in a shared
++ * section, or in a shared section under the page's stripe lock. Views change only under the mutex.
++ *
++ * A shared section must not fault and must not want the mutex: it touches no memory of the
++ * application (results are copied out after it), and it runs with the server signals blocked.
++ * A thread that already holds the mutex never starts one (virtual_owner).
++ */
++#define STRIPE_SHIFT 21
++#define STRIPE_LOCKS 1024
++#define STRIPE_MAX   8
++
++static struct { int lock; char pad[60]; } virtual_stripes[STRIPE_LOCKS] __attribute__((aligned(64)));
++static int virtual_sharers;          /* threads inside shared sections */
++static int virtual_closed;           /* a holder of virtual_mutex keeps shared sections out */
++static int virtual_waiters;          /* threads sleeping until they open again */
++static pthread_t virtual_owner;      /* that holder */
++static unsigned int virtual_depth;   /* how many times it has taken the mutex */
++static UINT64 vprot_begins, vprot_ends;  /* changes of bytes other than the watch bit, begun and ended */
++static BOOL vprot_unsynced;          /* an mprotect failed: the kernel may not follow the bytes anymore */
++
++struct stripe_set
++{
++    unsigned int count;
++    unsigned short index[STRIPE_MAX];
++};
++
++static const struct timespec futex_nap = { 0, 1000000 };  /* no sleep below depends on its wake-up alone */
++
++static inline void futex_wait_word( int *addr, int value )
++{
++    int saved = errno;
++    syscall( __NR_futex, addr, FUTEX_WAIT_PRIVATE, value, &futex_nap, NULL, 0 );
++    errno = saved;
++}
++
++static inline void futex_wake_word( int *addr, int count )
++{
++    int saved = errno;
++    syscall( __NR_futex, addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0 );
++    errno = saved;
++}
++
++/* keep shared sections out and wait for the threads inside; virtual_mutex was just taken */
++static void close_shared_sections(void)
++{
++    unsigned int i;
++    int count;
++
++    if (process_exiting) return;
++    if (virtual_depth++) return;
++    __atomic_store_n( &virtual_owner, pthread_self(), __ATOMIC_SEQ_CST );
++    __atomic_store_n( &virtual_closed, 1, __ATOMIC_SEQ_CST );
++    for (;;)
++    {
++        for (i = 0; i < 1000; i++)
++        {
++            if (!__atomic_load_n( &virtual_sharers, __ATOMIC_SEQ_CST ) || process_exiting) return;
++            __builtin_ia32_pause();
++        }
++        if ((count = __atomic_load_n( &virtual_sharers, __ATOMIC_SEQ_CST ))) futex_wait_word( &virtual_sharers, count );
++    }
++}
++
++/* let shared sections in again; virtual_mutex is about to be released */
++static void open_shared_sections(void)
++{
++    if (process_exiting) return;
++    if (--virtual_depth) return;
++    __atomic_store_n( &virtual_owner, 0, __ATOMIC_SEQ_CST );
++    __atomic_store_n( &virtual_closed, 0, __ATOMIC_SEQ_CST );
++    if (__atomic_load_n( &virtual_waiters, __ATOMIC_SEQ_CST )) futex_wake_word( &virtual_closed, 0x7fffffff );
++}
++
++static void leave_shared_section(void)
++{
++    if (!__atomic_sub_fetch( &virtual_sharers, 1, __ATOMIC_SEQ_CST ) && __atomic_load_n( &virtual_closed, __ATOMIC_SEQ_CST ))
++        futex_wake_word( &virtual_sharers, 1 );
++}
++
++/* TRUE: inside a shared section until leave_shared_section. FALSE: the caller takes virtual_mutex instead. */
++static BOOL enter_shared_section(void)
++{
++    unsigned int i, tries;
++
++    if (__atomic_load_n( &virtual_owner, __ATOMIC_SEQ_CST ) == pthread_self()) return FALSE;  /* inside a section of our own */
++    for (tries = 0; tries < 4 && !process_exiting; tries++)
++    {
++        __atomic_add_fetch( &virtual_sharers, 1, __ATOMIC_SEQ_CST );
++        if (!__atomic_load_n( &virtual_closed, __ATOMIC_SEQ_CST )) return TRUE;
++        leave_shared_section();
++        /* a holder of the mutex is at work: come back when it has left */
++        for (i = 0; i < virtual_mutex_spin && __atomic_load_n( &virtual_closed, __ATOMIC_SEQ_CST ); i++) __builtin_ia32_pause();
++        if (!__atomic_load_n( &virtual_closed, __ATOMIC_SEQ_CST )) continue;
++        __atomic_add_fetch( &virtual_waiters, 1, __ATOMIC_SEQ_CST );
++        futex_wait_word( &virtual_closed, 1 );
++        __atomic_sub_fetch( &virtual_waiters, 1, __ATOMIC_SEQ_CST );
++    }
++    return FALSE;  /* holders of the mutex keep coming: queue with them */
++}
++
++static void lock_stripe( int *lock )
++{
++    unsigned int i;
++    int free;
++
++    for (i = 0; i <= virtual_mutex_spin; i++)
++    {
++        free = 0;
++        if (__atomic_compare_exchange_n( lock, &free, 1, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) return;
++        __builtin_ia32_pause();
++    }
++    while (__atomic_exchange_n( lock, 2, __ATOMIC_SEQ_CST ))
++    {
++        if (process_exiting) return;
++        futex_wait_word( lock, 2 );
++    }
++}
++
++static void unlock_stripe( int *lock )
++{
++    if (__atomic_exchange_n( lock, 0, __ATOMIC_SEQ_CST ) == 2) futex_wake_word( lock, 1 );
++}
++
++static inline int *get_stripe( const void *addr )
++{
++    return &virtual_stripes[((UINT_PTR)addr >> STRIPE_SHIFT) & (STRIPE_LOCKS - 1)].lock;
++}
++
++/* the stripes of a range, in the order their locks are taken; FALSE if a shared section may not hold that many */
++static BOOL get_stripes( struct stripe_set *set, const void *base, size_t size )
++{
++    UINT_PTR first = (UINT_PTR)base >> STRIPE_SHIFT, last = ((UINT_PTR)base + size - 1) >> STRIPE_SHIFT;
++    unsigned int i, j;
++
++    if (!size || (UINT_PTR)base + size < (UINT_PTR)base || last - first >= STRIPE_MAX) return FALSE;
++    set->count = last - first + 1;
++    /* consecutive places in the table, which may wrap around its end once */
++    for (i = 0; i < set->count; i++)
++    {
++        unsigned short index = (first + i) & (STRIPE_LOCKS - 1);
++        for (j = i; j && set->index[j - 1] > index; j--) set->index[j] = set->index[j - 1];
++        set->index[j] = index;
++    }
++    return TRUE;
++}
++
++static void lock_stripes( const struct stripe_set *set )
++{
++    unsigned int i;
++    for (i = 0; i < set->count; i++) lock_stripe( &virtual_stripes[set->index[i]].lock );
++}
++
++static void unlock_stripes( const struct stripe_set *set )
++{
++    unsigned int i;
++    for (i = set->count; i; i--) unlock_stripe( &virtual_stripes[set->index[i - 1]].lock );
++}
++
++#endif  /* HAVE_FAST_WATCH */
++
++/***********************************************************************
++ *           lock_virtual_mutex
++ *
++ * virtual_mutex is held for microseconds at a time (a page's protection changed), by
++ * every thread that faults on a watched or guarded page; one that sleeps for it pays a
++ * futex wait and a wake-up each time. With WINE_VIRTUAL_MUTEX_SPIN a thread first tries
++ * that many times, pausing in between.
++ */
++static void lock_virtual_mutex(void)
++{
++    unsigned int i;
++
++    for (i = 0; i < virtual_mutex_spin; i++)
++    {
++        if (process_exiting || !pthread_mutex_trylock( &virtual_mutex )) goto locked;
++#if defined(__i386__) || defined(__x86_64__)
++        __builtin_ia32_pause();
++#endif
++    }
++    mutex_lock( &virtual_mutex );
++locked:
++#ifdef HAVE_FAST_WATCH
++    if (fast_watch & FAST_WATCH_SHARED) close_shared_sections();
++#endif
++    return;
++}
++
++static void unlock_virtual_mutex(void)
++{
++#ifdef HAVE_FAST_WATCH
++    if (fast_watch & FAST_WATCH_SHARED) open_shared_sections();
++#endif
++    mutex_unlock( &virtual_mutex );
++}
++
++static void enter_virtual_section( pthread_mutex_t *mutex, sigset_t *sigset )
++{
++    if (mutex != &virtual_mutex)
++    {
++        server_enter_uninterrupted_section( mutex, sigset );
++        return;
++    }
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    lock_virtual_mutex();
++}
++
++static void leave_virtual_section( pthread_mutex_t *mutex, sigset_t *sigset )
++{
++#ifdef HAVE_FAST_WATCH
++    if (mutex == &virtual_mutex && (fast_watch & FAST_WATCH_SHARED)) open_shared_sections();
++#endif
++    server_leave_uninterrupted_section( mutex, sigset );
++}
++#define server_enter_uninterrupted_section enter_virtual_section
++#define server_leave_uninterrupted_section leave_virtual_section
+ 
+ struct range_entry
+ {
+@@ -2062,12 +2321,120 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+         vprot = get_host_page_vprot( addr + count * host_page_size );
+         next = get_unix_prot( (vprot & ~clear) | set );
+         if (next == prot) continue;
+-        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
++        if (mprotect_exec( addr, count * host_page_size, prot )) goto failed;
+         addr += count * host_page_size;
+         prot = next;
+         count = 0;
+     }
+-    return mprotect_exec( addr, count * host_page_size, prot );
++    if (!mprotect_exec( addr, count * host_page_size, prot )) return 0;
++failed:
++#ifdef HAVE_FAST_WATCH
++    vprot_unsynced = TRUE;  /* from now on protections are set again for whole ranges, as without fast_watch */
++#endif
++    return -1;
++}
++
++
++#ifdef HAVE_FAST_WATCH
++/***********************************************************************
++ *           find_open_write_watches
++ *
++ * The pages of a range in a write-watched view whose watch is open (written since it was reset),
++ * looking at eight protection bytes at a time. At most 'max' pages are found and, with 'pages',
++ * noted. Returns their count, where the search stopped, and the range from the first to the
++ * end of the last page found (*first is NULL without any).
++ */
++static ULONG_PTR find_open_write_watches( char *addr, char *end, void **pages, ULONG_PTR max,
++                                          char **stop, char **first, char **last )
++{
++    static const UINT64 all_watched = (UINT64)0x0101010101010101 * VPROT_WRITEWATCH;
++    ULONG_PTR count = 0;
++
++    *first = *last = NULL;
++    while (addr < end && count < max)
++    {
++        size_t idx = (size_t)addr >> page_shift;
++        const BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++
++        if (!(idx & 7) && (size_t)(end - addr) >= 8 * page_size)
++        {
++            UINT64 word;
++            memcpy( &word, ptr, sizeof(word) );
++            if ((word & all_watched) == all_watched)
++            {
++                addr += 8 * page_size;
++                continue;
++            }
++        }
++        if (!(*ptr & VPROT_WRITEWATCH))
++        {
++            if (pages) pages[count] = addr;
++            count++;
++            if (!*first) *first = addr;
++            *last = addr + page_size;
++        }
++        addr += page_size;
++    }
++    *stop = addr;
++    return count;
++}
++
++
++/***********************************************************************
++ *           close_write_watches
++ *
++ * Reset the write watches from the first to the last page found open. The pages around them
++ * have their watch bit set and are read-only to the kernel already: nothing to do for those.
++ */
++static void close_write_watches( char *first, char *last )
++{
++    set_page_vprot_bits( first, last - first, VPROT_WRITEWATCH, 0 );
++    mprotect_range( first, last - first, 0, 0 );
++}
++#endif  /* HAVE_FAST_WATCH */
++
++
++/***********************************************************************
++ *           write_watch_opens
++ *
++ * Whether a page is committed plain data that only its write watch keeps from being written.
++ */
++static BOOL write_watch_opens( const char *page )
++{
++    BYTE vprot = get_host_page_vprot( page );
++
++    if (!(vprot & VPROT_WRITEWATCH) || !(vprot & VPROT_COMMITTED)) return FALSE;
++    if (vprot & (VPROT_GUARD | VPROT_EXEC | VPROT_WRITECOPY)) return FALSE;
++    return (get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE) != 0;
++}
++
++
++/***********************************************************************
++ *           open_write_watch
++ *
++ * A write to a write-watched page: note it written and let the write through.
++ *
++ * Without kernel write watches every first write to a page since its watch was reset
++ * is a signal, taken under virtual_mutex, and a change of one page's protection. With
++ * WINE_WRITE_WATCH_WINDOW_KB the watched pages around the one written, in the aligned
++ * window of that size, are noted written and opened with it: a writer that goes through
++ * a block faults once for it. Pages noted written that were not are reported by
++ * NtGetWriteWatch as written; a caller must take the report as "may have changed".
++ */
++static void open_write_watch( char *page )
++{
++    char *start = page, *end = page + host_page_size;
++
++    if (write_watch_window > host_page_size)
++    {
++        char *low = (char *)((UINT_PTR)page & ~(write_watch_window - 1));
++        char *high = low + write_watch_window;
++
++        while (start > low && write_watch_opens( start - host_page_size )) start -= host_page_size;
++        while (end < high && write_watch_opens( end )) end += host_page_size;
++    }
++    set_page_vprot_bits( start, end - start, 0, VPROT_WRITEWATCH );
++    mprotect_range( start, end - start, 0, 0 );
+ }
+ 
+ 
+@@ -2078,6 +2445,10 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++#ifdef HAVE_FAST_WATCH
++    /* a query in a shared section reads the bytes without the stripes' locks: it must see none half changed */
++    if (fast_watch & FAST_WATCH_STRIPES) __atomic_add_fetch( &vprot_begins, 1, __ATOMIC_SEQ_CST );
++#endif
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+         /* each page may need different protections depending on write watch flag */
+@@ -2089,6 +2460,9 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
++#ifdef HAVE_FAST_WATCH
++    if (fast_watch & FAST_WATCH_STRIPES) __atomic_add_fetch( &vprot_ends, 1, __ATOMIC_SEQ_CST );
++#endif
+     return !mprotect_range( base, size, 0, 0 );
+ }
+ 
+@@ -2163,6 +2537,16 @@ static void reset_write_watches( void *base, SIZE_T size )
+         if (!enable_write_exceptions) return;
+         if (!set_page_vprot_exec_write_protect( base, size )) return;
+     }
++#ifdef HAVE_FAST_WATCH
++    else if ((fast_watch & FAST_WATCH_NARROW) && !vprot_unsynced)
++    {
++        char *stop, *first, *last;
++
++        find_open_write_watches( base, (char *)base + size, NULL, ~(ULONG_PTR)0, &stop, &first, &last );
++        if (first) close_write_watches( first, last );
++        return;
++    }
++#endif
+     else set_page_vprot_bits( base, size, VPROT_WRITEWATCH, 0 );
+ 
+     mprotect_range( base, size, 0, 0 );
+@@ -3927,6 +4311,15 @@ void virtual_init(void)
+     pthread_mutex_init( &virtual_mutex, &attr );
+     pthread_mutexattr_destroy( &attr );
+ 
++#ifdef HAVE_FAST_WATCH
++    /* before the mutex is first taken: taking and releasing it must agree on the shared sections */
++    if ((preload = getenv("WINE_VIRTUAL_FAST_WATCH")))
++    {
++        fast_watch = strtoul( preload, NULL, 0 ) & (FAST_WATCH_SCAN | FAST_WATCH_FAULT | FAST_WATCH_SHARED | FAST_WATCH_STRIPES);
++        if (fast_watch & FAST_WATCH_STRIPES) fast_watch |= FAST_WATCH_SHARED;
++    }
++#endif
++
+ #ifdef __aarch64__
+     host_page_size = sysconf( _SC_PAGESIZE );
+     host_page_mask = host_page_size - 1;
+@@ -3948,6 +4341,19 @@ void virtual_init(void)
+ 
+     mmap_init( preload_info ? *preload_info : NULL );
+ 
++    if ((preload = getenv("WINE_WRITE_WATCH_WINDOW_KB")))
++    {
++        size_t window = (size_t)strtoul( preload, NULL, 10 ) << 10;
++        /* a power of two of host pages, 2 MB at the most */
++        if (window > host_page_size && window <= 0x200000 && !(window & (window - 1)))
++            write_watch_window = window;
++    }
++    if ((preload = getenv("WINE_VIRTUAL_MUTEX_SPIN")))
++    {
++        unsigned long tries = strtoul( preload, NULL, 10 );
++        virtual_mutex_spin = min( tries, 100000 );
++    }
++
+     if ((preload = getenv("WINEPRELOADRESERVE")))
+     {
+         unsigned long start, end;
+@@ -4915,6 +5321,36 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
+ }
+ 
+ 
++/***********************************************************************
++ *           handle_write_fault
++ *
++ * A write fault on a page that is not a guard page. The caller holds virtual_mutex or, in a
++ * shared section, the page's stripe.
++ */
++static NTSTATUS handle_write_fault( EXCEPTION_RECORD *rec, char *page, BYTE vprot )
++{
++    NTSTATUS ret = STATUS_ACCESS_VIOLATION;
++
++    if (vprot & VPROT_WRITEWATCH)
++    {
++        if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !ntdll_get_thread_data()->allow_writes)
++        {
++            rec->NumberParameters = 3;
++            rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
++            ret = STATUS_IN_PAGE_ERROR;
++        }
++        else open_write_watch( page );
++    }
++    /* ignore fault if page is writable now */
++    if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
++    {
++        if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
++            ret = STATUS_SUCCESS;
++    }
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_handle_fault
+  */
+@@ -4926,7 +5362,43 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+     char *page = ROUND_ADDR( addr, host_page_mask );
+     BYTE vprot;
+ 
+-    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++#ifdef HAVE_FAST_WATCH
++    if (fast_watch & FAST_WATCH_FAULT)
++    {
++        /* The page's byte says whether the fault is ours: only on a guard page, on a page with a
++         * write watch to open, or on a page that has become writable is there anything to do.
++         * Any other fault goes to the application as it is, as it would after waiting for the
++         * mutex; the byte is read once, and a change of it under way could as well have finished
++         * just before the fault or begun just after. Table blocks of bytes are never freed. */
++        vprot = get_host_page_vprot( page );
++        if (!(vprot & (VPROT_GUARD | VPROT_WRITEWATCH)) &&
++            (err != EXCEPTION_WRITE_FAULT || !(get_unix_prot( vprot ) & PROT_WRITE)))
++        {
++            rec->ExceptionCode = ret;
++            return ret;
++        }
++    }
++    if ((fast_watch & FAST_WATCH_STRIPES) && enter_shared_section())
++    {
++        int *stripe = get_stripe( page );
++        BOOL done = TRUE;
++
++        /* what open_write_watch changes lies in the page's aligned window of 2 MiB at the most: in its stripe */
++        lock_stripe( stripe );
++        vprot = get_host_page_vprot( page );
++        if (vprot & VPROT_GUARD) done = FALSE;  /* a stack to grow, a guard to take away: with the mutex */
++        else if (err == EXCEPTION_WRITE_FAULT) ret = handle_write_fault( rec, page, vprot );
++        unlock_stripe( stripe );
++        leave_shared_section();
++        if (done)
++        {
++            rec->ExceptionCode = ret;
++            return ret;
++        }
++    }
++#endif
++
++    lock_virtual_mutex();  /* no need for signal masking inside signal handler */
+     vprot = get_host_page_vprot( page );
+ 
+ #ifdef __APPLE__
+@@ -4949,30 +5421,8 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+         }
+         else ret = grow_thread_stack( page, &stack_info );
+     }
+-    else if (err == EXCEPTION_WRITE_FAULT)
+-    {
+-        if (vprot & VPROT_WRITEWATCH)
+-        {
+-            if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !ntdll_get_thread_data()->allow_writes)
+-            {
+-                rec->NumberParameters = 3;
+-                rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
+-                ret = STATUS_IN_PAGE_ERROR;
+-            }
+-            else
+-            {
+-                set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+-                mprotect_range( page, host_page_size, 0, 0 );
+-            }
+-        }
+-        /* ignore fault if page is writable now */
+-        if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+-        {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+-                ret = STATUS_SUCCESS;
+-        }
+-    }
+-    mutex_unlock( &virtual_mutex );
++    else if (err == EXCEPTION_WRITE_FAULT) ret = handle_write_fault( rec, page, vprot );
++    unlock_virtual_mutex();
+     rec->ExceptionCode = ret;
+     return ret;
+ }
+@@ -5012,13 +5462,13 @@ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *r
+     else if (stack < stack_info.limit)
+     {
+         char *page = ROUND_ADDR( stack, host_page_mask );
+-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++        lock_virtual_mutex();  /* no need for signal masking inside signal handler */
+         if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( page, &stack_info ))
+         {
+             rec->ExceptionCode = STATUS_STACK_OVERFLOW;
+             rec->NumberParameters = 0;
+         }
+-        mutex_unlock( &virtual_mutex );
++        unlock_virtual_mutex();
+     }
+ #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
+     VALGRIND_MAKE_MEM_UNDEFINED( stack, size );
+@@ -5881,6 +6331,76 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+ }
+ 
+ 
++#ifdef HAVE_FAST_WATCH
++/***********************************************************************
++ *           enter_range_section
++ *
++ * Enter a section for a range of pages: a shared one under the range's stripes if 'stripes'
++ * is given and one can be had (TRUE), virtual_mutex otherwise (FALSE).
++ */
++static BOOL enter_range_section( const struct stripe_set *stripes, sigset_t *sigset )
++{
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    if (stripes && enter_shared_section())
++    {
++        lock_stripes( stripes );
++        return TRUE;
++    }
++    lock_virtual_mutex();
++    return FALSE;
++}
++
++static void leave_range_section( const struct stripe_set *stripes, BOOL shared, sigset_t *sigset )
++{
++    if (shared)
++    {
++        unlock_stripes( stripes );
++        leave_shared_section();
++    }
++    else unlock_virtual_mutex();
++    pthread_sigmask( SIG_SETMASK, sigset, NULL );
++}
++
++
++/***********************************************************************
++ *           protect_shared
++ *
++ * NtProtectVirtualMemory in a shared section, for a range of a plain view. FALSE: not done.
++ */
++static BOOL protect_shared( char *base, SIZE_T size, ULONG new_prot, DWORD *old, unsigned int *status )
++{
++    struct stripe_set stripes;
++    struct file_view *view;
++    sigset_t sigset;
++    BOOL done = FALSE;
++    BYTE vprot;
++
++    if (simulate_writecopy || TRACE_ON(virtual) || !get_stripes( &stripes, base, size )) return FALSE;
++
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    if (enter_shared_section())
++    {
++        /* not a section whose committed pages the server keeps, nor an image with its private copies */
++        if ((view = find_view( base, size )) && !(view->protect & (SEC_RESERVE | SEC_IMAGE)))
++        {
++            lock_stripes( &stripes );
++            if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
++            {
++                *old = get_win32_prot( vprot, view->protect );
++                *status = set_protection( view, base, size, new_prot );
++            }
++            else *status = STATUS_NOT_COMMITTED;
++            unlock_stripes( &stripes );
++            done = TRUE;
++        }
++        leave_shared_section();
++    }
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++    return done;
++}
++#endif  /* HAVE_FAST_WATCH */
++
++
+ /***********************************************************************
+  *             NtProtectVirtualMemory   (NTDLL.@)
+  *             ZwProtectVirtualMemory   (NTDLL.@)
+@@ -5931,6 +6451,10 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+     size = ROUND_SIZE( addr, size, page_mask );
+     base = ROUND_ADDR( addr, page_mask );
+ 
++#ifdef HAVE_FAST_WATCH
++    if ((fast_watch & FAST_WATCH_STRIPES) && protect_shared( base, size, new_prot, &old, &status )) goto done;
++#endif
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     if ((view = find_view( base, size )))
+@@ -5976,6 +6500,9 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+ 
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+ 
++#ifdef HAVE_FAST_WATCH
++done:
++#endif
+     if (status == STATUS_SUCCESS)
+     {
+         *addr_ptr = base;
+@@ -6062,21 +6589,18 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
+ }
+ 
+ 
+-static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
++/* Fill the basic information of the region at a page. In a shared section ('shared') nothing may be
++ * changed and the server may not be asked: a view that needs it is left to the caller (FALSE). */
++static BOOL get_region_info( char *base, MEMORY_BASIC_INFORMATION *info, BOOL shared )
+ {
+-    char *base, *alloc_base, *alloc_end;
++    char *alloc_base, *alloc_end;
+     struct file_view *view;
+     BOOL fake_reserved;
+-    sigset_t sigset;
+-
+-    base = ROUND_ADDR( addr, page_mask );
+-
+-    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+ 
+     /* Find the view containing the address */
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     view = get_memory_region_size( base, &alloc_base, &alloc_end, &fake_reserved );
++    if (shared && view && (view->protect & SEC_RESERVE)) return FALSE;
+ 
+     /* Fill the info structure */
+ 
+@@ -6115,6 +6639,63 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         else if (view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) info->Type = MEM_MAPPED;
+         else info->Type = MEM_PRIVATE;
+     }
++    return TRUE;
++}
++
++#ifdef HAVE_FAST_WATCH
++/***********************************************************************
++ *           query_shared
++ *
++ * The basic information of a region, read in a shared section without the stripes' locks: the
++ * region may run over any number of stripes. With FAST_WATCH_STRIPES bytes are changed in two
++ * ways in shared sections. The watch bit does not show in the information. All other bits are
++ * changed by set_vprot, which counts each change begun and ended: the information is good if no
++ * change was under way when the reading began and none had begun when it ended. FALSE: not done.
++ */
++static BOOL query_shared( char *base, MEMORY_BASIC_INFORMATION *info )
++{
++    MEMORY_BASIC_INFORMATION local;
++    unsigned int tries;
++    sigset_t sigset;
++    BOOL again = TRUE, done = FALSE;
++
++    for (tries = 0; tries < 8 && again && !done; tries++)
++    {
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++        if ((again = enter_shared_section()))
++        {
++            UINT64 ends = __atomic_load_n( &vprot_ends, __ATOMIC_SEQ_CST );
++            UINT64 begins = __atomic_load_n( &vprot_begins, __ATOMIC_SEQ_CST );
++
++            if (begins == ends)
++            {
++                again = get_region_info( base, &local, TRUE );
++                done = again && __atomic_load_n( &vprot_begins, __ATOMIC_SEQ_CST ) == begins;
++            }
++            leave_shared_section();
++        }
++        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++    }
++    if (done) *info = local;  /* the caller's memory, outside the section */
++    return done;
++}
++#endif  /* HAVE_FAST_WATCH */
++
++static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
++{
++    char *base;
++    sigset_t sigset;
++
++    base = ROUND_ADDR( addr, page_mask );
++
++    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
++
++#ifdef HAVE_FAST_WATCH
++    if ((fast_watch & FAST_WATCH_SHARED) && query_shared( base, info )) return STATUS_SUCCESS;
++#endif
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    get_region_info( base, info, FALSE );
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     return STATUS_SUCCESS;
+@@ -7147,6 +7728,109 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+ }
+ 
+ 
++#ifdef HAVE_FAST_WATCH
++/***********************************************************************
++ *           get_write_watch_fast
++ *
++ * NtGetWriteWatch for software write watches. The open watches are found a word of pages at a
++ * time, and a reset changes protections from the first to the last page found only: none if no
++ * page was written.
++ *
++ * With FAST_WATCH_SHARED a shared section looks first, with no lock of its own: if nothing is to
++ * be reset (not asked for, or no page open) that was all. Without any reset a look need not be
++ * exact to the instant: a page opened meanwhile stays open and is reported by the next call.
++ * Only for a reset is the span from the first to the last open page looked at again and reset in
++ * one section: a shared one under that span's stripes with FAST_WATCH_STRIPES, if they are few,
++ * else under the mutex. Pages outside the span were closed at the look; one opened since stays
++ * open for the next call.
++ *
++ * The pages found go to the caller between sections, a buffer at a time, so that a fault on the
++ * caller's memory finds no lock held; each page is read and reset in one section, which is all a
++ * caller can tell.
++ */
++static NTSTATUS get_write_watch_fast( ULONG flags, char *base, SIZE_T size, PVOID *addresses, ULONG_PTR *count )
++{
++    void *found[512];
++    struct stripe_set stripes;
++    BOOL reset = (flags & WRITE_WATCH_FLAG_RESET) != 0;
++    ULONG_PTR max = *count, total = 0;
++    char *addr = base, *end = base + size;
++    sigset_t sigset;
++
++    do
++    {
++        ULONG_PTR room = min( max - total, ARRAY_SIZE(found) ), n = 0;
++        char *stop = end, *first = addr, *last = end, *stopped, *reset_first, *reset_last;
++        BOOL shared, striped, valid = FALSE, done = FALSE;
++
++        if (fast_watch & FAST_WATCH_SHARED)
++        {
++            pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++            if (enter_shared_section())
++            {
++                if ((valid = is_write_watch_range( base, size )))
++                    n = find_open_write_watches( addr, end, found, room, &stop, &first, &last );
++                leave_shared_section();
++                done = !valid || !reset || !first;
++            }
++            pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++        }
++        if (!done)
++        {
++            striped = (fast_watch & FAST_WATCH_STRIPES) && get_stripes( &stripes, first, last - first );
++            shared = enter_range_section( striped ? &stripes : NULL, &sigset );
++            if ((valid = is_write_watch_range( base, size )))
++            {
++                n = find_open_write_watches( first, last, found, room, &stopped, &reset_first, &reset_last );
++                if (reset && reset_first) close_write_watches( reset_first, reset_last );
++                if (stopped < last) stop = stopped;  /* the buffer is full: the rest of the span is next */
++            }
++            leave_range_section( &stripes, shared, &sigset );
++        }
++        if (!valid) return STATUS_INVALID_PARAMETER;
++        memcpy( addresses + total, found, n * sizeof(*found) );
++        total += n;
++        addr = stop;
++    } while (addr < end && total < max);
++
++    *count = total;
++    return STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ *           open_write_watch_range_fast
++ *
++ * NtGetWriteWatch with WINE_WRITE_WATCH_FLAG_OPEN, changing protections from the first to the last
++ * page opened only; with FAST_WATCH_STRIPES in a shared section if the range has few stripes.
++ */
++static NTSTATUS open_write_watch_range_fast( char *base, SIZE_T size )
++{
++    struct stripe_set stripes;
++    BOOL striped = (fast_watch & FAST_WATCH_STRIPES) && get_stripes( &stripes, base, size );
++    char *page, *end = base + size, *first = NULL, *last = NULL;
++    NTSTATUS status = STATUS_SUCCESS;
++    sigset_t sigset;
++    BOOL shared = enter_range_section( striped ? &stripes : NULL, &sigset );
++
++    if (is_write_watch_range( base, size ))
++    {
++        for (page = base; page < end; page += host_page_size)
++        {
++            if (!write_watch_opens( page )) continue;
++            set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
++            if (!first) first = page;
++            last = page + host_page_size;
++        }
++        if (first) mprotect_range( first, last - first, 0, 0 );
++    }
++    else status = STATUS_INVALID_PARAMETER;
++    leave_range_section( &stripes, shared, &sigset );
++    return status;
++}
++#endif  /* HAVE_FAST_WATCH */
++
++
+ /***********************************************************************
+  *             NtGetWriteWatch   (NTDLL.@)
+  *             ZwGetWriteWatch   (NTDLL.@)
+@@ -7162,6 +7846,36 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+ 
+     if (!count || !granularity) return STATUS_ACCESS_VIOLATION;
+     if (!*count || !size) return STATUS_INVALID_PARAMETER;
++    if (flags == WINE_WRITE_WATCH_FLAG_OPEN)
++    {
++        /* The caller is about to write the range: its watched pages are noted written
++         * and opened in one go, where each would take a fault of its own. No address is
++         * returned. Not with kernel write watches, which take no faults. */
++        if (use_kernel_writewatch) return STATUS_INVALID_PARAMETER;
++#ifdef HAVE_FAST_WATCH
++        if ((fast_watch & FAST_WATCH_NARROW) && !vprot_unsynced)
++        {
++            if ((status = open_write_watch_range_fast( base, size ))) return status;
++            *count = 0;
++            *granularity = page_size;
++            return STATUS_SUCCESS;
++        }
++#endif
++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        if (is_write_watch_range( base, size ))
++        {
++            char *page, *end = (char *)base + size;
++
++            for (page = base; page < end; page += host_page_size)
++                if (write_watch_opens( page )) set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
++            mprotect_range( base, size, 0, 0 );
++            *count = 0;
++            *granularity = page_size;
++        }
++        else status = STATUS_INVALID_PARAMETER;
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return status;
++    }
+     if (flags & ~WRITE_WATCH_FLAG_RESET) return STATUS_INVALID_PARAMETER;
+ 
+     if (!addresses) return STATUS_ACCESS_VIOLATION;
+@@ -7169,6 +7883,15 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+     TRACE( "%p %x %p-%p %p %lu\n", process, flags, base, (char *)base + size,
+            addresses, *count );
+ 
++#ifdef HAVE_FAST_WATCH
++    if ((fast_watch & FAST_WATCH_NARROW) && !use_kernel_writewatch && !vprot_unsynced)
++    {
++        if ((status = get_write_watch_fast( flags, base, size, addresses, count ))) return status;
++        *granularity = page_size;
++        return STATUS_SUCCESS;
++    }
++#endif
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     if (is_write_watch_range( base, size ))
+@@ -7222,6 +7945,38 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
+ 
+     if (!size) return STATUS_INVALID_PARAMETER;
+ 
++#ifdef HAVE_FAST_WATCH
++    if ((fast_watch & FAST_WATCH_SHARED) && !use_kernel_writewatch)
++    {
++        struct stripe_set stripes;
++
++        if ((fast_watch & FAST_WATCH_STRIPES) && get_stripes( &stripes, base, size ))
++        {
++            BOOL shared = enter_range_section( &stripes, &sigset );
++
++            if (is_write_watch_range( base, size )) reset_write_watches( base, size );
++            else status = STATUS_INVALID_PARAMETER;
++            leave_range_section( &stripes, shared, &sigset );
++            return status;
++        }
++        if (!vprot_unsynced)
++        {
++            /* a look in a shared section: no watch open, nothing to reset */
++            char *stop, *first = base, *last;
++
++            pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++            if (enter_shared_section())
++            {
++                if (is_write_watch_range( base, size ))
++                    find_open_write_watches( base, (char *)base + size, NULL, 1, &stop, &first, &last );
++                leave_shared_section();
++            }
++            pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++            if (!first) return STATUS_SUCCESS;
++        }
++    }
++#endif
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     if (is_write_watch_range( base, size ))
