@@ -134,9 +134,36 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_touch",
+    ".globl victory_safe_touch_at",
+    ".globl victory_safe_touch_after",
+    ".globl victory_safe_touch_failed",
+    // rcx the first byte, rdx how many, r8 from one to the next: each byte
+    // is stored with what it holds, in one locked instruction, so that a
+    // store of another thread's is not lost. eax: whether all could be.
+    "victory_safe_touch:",
+    "test rdx, rdx",
+    "jz 3f",
+    "2:",
+    "victory_safe_touch_at:",
+    "lock or byte ptr [rcx], 0",
+    "victory_safe_touch_after:",
+    "add rcx, r8",
+    "dec rdx",
+    "jnz 2b",
+    "3:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_touch_failed:",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
+    fn victory_safe_touch(at: *mut u8, count: usize, step: usize) -> u32;
+    fn victory_safe_touch_at();
+    fn victory_safe_touch_after();
+    fn victory_safe_touch_failed();
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
@@ -355,7 +382,24 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_put_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_touch_at as *const () as usize, victory_safe_touch_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_touch_failed as *const () as usize)
+}
+
+/// Writes every `step`th byte of the `len` bytes at `at` with what it
+/// holds: the memory is as it was, and each of those pages is one the
+/// system has seen written (a page it keeps read-only until its first
+/// write is writable afterwards). False if a page could not be written.
+///
+/// # Safety
+/// As [`copy`]'s destination, with the fault handler in place
+/// (`crate::watch::install`).
+pub(crate) unsafe fn touch(at: *mut u8, len: usize, step: usize) -> bool {
+    // SAFETY: a fault leaves through the failing exit ([`failing_exit`]).
+    unsafe { victory_safe_touch(at, len.div_ceil(step.max(1)), step.max(1)) != 0 }
 }
 
 #[cfg(test)]
@@ -676,6 +720,26 @@ mod tests {
                     kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
                 );
             }
+        }
+    }
+
+    /// A touch leaves every byte as it was and fails on memory that is not
+    /// there.
+    #[test]
+    fn a_touch_writes_pages_and_changes_nothing() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        // SAFETY: inside the allocation.
+        unsafe {
+            let was = std::slice::from_raw_parts(pages.0, pages.1).to_vec();
+            assert!(touch(pages.0, pages.1, 4096));
+            assert!(touch(pages.0.add(5), 1, 4096));
+            assert!(touch(pages.0, 0, 4096));
+            assert_eq!(std::slice::from_raw_parts(pages.0, pages.1), &was[..]);
+            assert_ne!(VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT), 0);
+            assert!(!touch(pages.0, pages.1, 4096));
+            assert!(touch(pages.0, 4096, 4096));
         }
     }
 

@@ -117,6 +117,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// In place in private memory with its shader writes declared
+    /// (`crate::inplace::tracked`): the last submissions whose lists read
+    /// or wrote it through this buffer ([`Shadow::bound_now`], [`READERS`]).
+    /// Until they have landed the card may still be reading the title's
+    /// bytes there.
+    readers: Option<Arc<Readers>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1038,6 +1044,82 @@ static RELAY_FETCHED: AtomicU64 = AtomicU64::new(0);
 /// merged ([`RELAY_FETCHED`]).
 pub(crate) fn relay_fetched(number: u64) {
     RELAY_FETCHED.fetch_max(number, Ordering::AcqRel);
+}
+
+/// The last two submissions that read or wrote a piece of private memory
+/// in place through its buffer (`crate::inplace::tracked`). Two, because
+/// the one being prepared notes itself before it asks who else reads the
+/// memory. Noted by the submitting thread alone, in rising order.
+#[derive(Default)]
+pub(crate) struct Readers([AtomicU64; 2]);
+
+impl Readers {
+    pub(crate) fn note(&self, submission: u64) {
+        let last = self.0[0].load(Ordering::Relaxed);
+        if last != submission {
+            self.0[1].store(last, Ordering::Relaxed);
+            self.0[0].store(submission, Ordering::Relaxed);
+        }
+    }
+
+    /// The last submission that did, other than `own` (0: any); 0 for none.
+    pub(crate) fn before(&self, own: u64) -> u64 {
+        let last = self.0[0].load(Ordering::Relaxed);
+        if last != own { last } else { self.0[1].load(Ordering::Relaxed) }
+    }
+}
+
+/// The private memory in place that declares its writes, by title address:
+/// where each piece begins, the number of its buffer, where it ends and
+/// who reads it.
+pub(crate) struct Placements {
+    all: std::collections::BTreeMap<(u64, u64), (u64, Arc<Readers>)>,
+    /// The longest ever added: nothing that touches a range begins further
+    /// below it.
+    longest: u64,
+}
+
+impl Placements {
+    pub(crate) const fn new() -> Self {
+        Placements { all: std::collections::BTreeMap::new(), longest: 0 }
+    }
+
+    /// Buffer `id` is placed over `[start, start + len)`.
+    pub(crate) fn add(&mut self, start: u64, len: u64, id: u64) -> Arc<Readers> {
+        let readers = Arc::<Readers>::default();
+        self.longest = self.longest.max(len);
+        self.all.insert((start, id), (start.saturating_add(len), readers.clone()));
+        readers
+    }
+
+    pub(crate) fn remove(&mut self, start: u64, id: u64) {
+        self.all.remove(&(start, id));
+    }
+
+    /// The last submission that read or wrote memory in place touching
+    /// `[at, at + len)`; 0 for none.
+    pub(crate) fn last(&self, at: u64, len: u64) -> u64 {
+        let end = at.saturating_add(len.max(1));
+        self.all
+            .range((at.saturating_sub(self.longest), 0)..(end, 0))
+            .filter(|(_, (to, _))| *to > at)
+            .map(|(_, (_, readers))| readers.before(0))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The buffers placed over private memory that declares its writes
+/// ([`readers_bound`]): from [`Shadow::placed`] until the buffer goes.
+static READERS: RwLock<Placements> = RwLock::new(Placements::new());
+
+/// The last submission that read or wrote private memory in place in
+/// `[at, at + len)` through a buffer placed there ([`Shadow::bound_now`]);
+/// 0 for none. A write of ours into that memory on the CPU (a title buffer
+/// copy done at submission) is seen by the card at once: it waits until
+/// that submission has landed.
+pub(crate) fn readers_bound(at: u64, len: u64) -> u64 {
+    READERS.read().unwrap_or_else(|e| e.into_inner()).last(at, len)
 }
 
 /// With [`relay`]: how many submissions that are not copied back yet
@@ -2604,6 +2686,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
+            if self.readers.is_some() {
+                READERS.write().unwrap_or_else(|e| e.into_inner()).remove(self.start, self.id);
+            }
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
@@ -3058,6 +3143,11 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
+        Shadow::in_place_of(placed, start, len, window)
+    }
+
+    /// [`Shadow::placed`], the buffer named.
+    fn in_place_of(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
@@ -3066,7 +3156,26 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        // Title memory itself among flights: who reads it is kept.
+        if placed.tracked {
+            shadow.readers = Some(READERS.write().unwrap_or_else(|e| e.into_inner()).add(start, len, shadow.id));
+        }
         shadow
+    }
+
+    /// Whether it is private memory in place that declares what shaders
+    /// write through it (`crate::inplace::tracked`).
+    pub(crate) fn tracked(&self) -> bool {
+        self.readers.is_some()
+    }
+
+    /// The submission being prepared reads or writes memory in place
+    /// through this buffer (at submission, for every copy its lists bring
+    /// up to date).
+    pub(crate) fn bound_now(&self) {
+        if let Some(readers) = &self.readers {
+            readers.note(PREPARED.load(Ordering::Relaxed));
+        }
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -3117,6 +3226,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            readers: None,
         }
     }
 
@@ -3138,12 +3248,12 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
+        // compare, nothing to copy back.
         if self.place.is_some() {
             crate::probe::note(crate::probe::Seen::InPlace, address as usize, len as usize);
+            if let Some((address, len)) = self.declares_in_place(address, len) {
+                list.defer_gpu_write(self, address, len);
+            }
             return;
         }
         // A copy of write-combined title memory, which the title's CPU
@@ -3160,6 +3270,23 @@ impl Shadow {
         let len = len.min(self.left(address));
         crate::probe::note(crate::probe::Seen::ToCopyBack, address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// What memory in place declares to a list whose shaders may write
+    /// `[address, address + len)` through it: the range, cut to the buffer,
+    /// if it declares at all (`crate::inplace::tracked`). The range then
+    /// stands in the flight's line as a copy's does, and its landing tells
+    /// the write watch ([`Shadow::copy_back_done`]). Else nothing, and no
+    /// wait is made on its account: for submissions that are waited for.
+    /// shortcut: another host copy of the same bytes (a title buffer inside
+    /// this one with a copy of its own, a texture in it) is then not told:
+    /// the card's writes are not seen by write watching.
+    pub(crate) fn declares_in_place(&self, address: u64, len: u64) -> Option<(usize, usize)> {
+        if !self.tracked() {
+            return None;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        Some((address as usize, len.min(self.left(address)) as usize))
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -3521,6 +3648,18 @@ impl Shadow {
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         if self.place.is_some() {
+            // The fence is complete, and the card's bytes are in title
+            // memory. Its stores did not fault and the write watch saw none
+            // of them: private memory is shown at this address and no
+            // other, so the ranges are all there is to tell of.
+            if self.tracked() {
+                for (from, to) in joined(ranges.to_vec()) {
+                    let (a, b) = self.inside(from, to - from);
+                    if a < b {
+                        crate::watch::card_wrote(self.start as usize + a, b - a);
+                    }
+                }
+            }
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -4580,6 +4719,20 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    /// Private title memory `[start, start + len)` in place with no heap
+    /// behind it, a window; its shader writes declared if `tracked`
+    /// (`crate::inplace::tracked`). It is never let go.
+    pub(crate) fn unbacked_in_place(start: u64, len: u64, tracked: bool) -> Arc<Shadow> {
+        // SAFETY: interface pointers nothing calls.
+        let (buffer, heap) = unsafe {
+            (std::mem::transmute::<usize, ID3D12Resource>(8), std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8))
+        };
+        let placed = crate::inplace::Placed { buffer, heap, gpu: 0, bias: 0, tracked };
+        let shadow = Arc::new(Shadow::in_place_of(placed, start, len, true));
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
