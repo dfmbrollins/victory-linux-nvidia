@@ -2691,6 +2691,10 @@ enum Step {
     /// A sparse upload consumes the staging buffer's held-mip mask in the
     /// next step. Complete this refresh before that metadata is read.
     TextureReady(std::sync::Arc<crate::texture::Staging>),
+    /// The list's copy takes a texture's staging buffer as the submission's
+    /// refresh of it leaves it: what the host copy then holds is noted once
+    /// the textures due are up to date ([`Batch::refresh_textures`]).
+    Held(std::sync::Arc<crate::texture::Staging>),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
     /// A title buffer copy that the list does on the card ([`place`]): what
@@ -3560,7 +3564,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) | Step::Held(..) => {}
             }
         }
     }
@@ -8128,6 +8132,16 @@ impl HostList {
         self.deferred().copies.push(Step::TextureReady(staging));
     }
 
+    /// The list uploads `staging`'s buffer: when the submission has brought
+    /// it up to date, its host copy is told what it holds. Not a step of
+    /// ours that runs where it stands ([`HostList::defer_host`]): textures
+    /// are brought up to date together, after the steps that ask for it,
+    /// and what the buffer was last filled from before that is not what
+    /// the list copies.
+    pub(crate) fn defer_held(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().copies.push(Step::Held(staging));
+    }
+
     /// A copy source owned exclusively by this list until reset after its
     /// last execution. A different list can prepare its movie plane concurrently.
     pub(crate) fn plane_upload(
@@ -8282,6 +8296,10 @@ impl HostList {
                     if batch.texture_due(staging) {
                         staging.refresh();
                     }
+                    continue;
+                }
+                Step::Held(staging) => {
+                    batch.held.push(staging.clone());
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
@@ -8528,6 +8546,9 @@ struct Batch {
     textures: std::collections::HashSet<usize>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Those a list of the submission uploads: their host copies are told
+    /// what they hold when the ones due are up to date.
+    held: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
@@ -9226,20 +9247,22 @@ impl Batch {
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// The textures due are brought up to date.
+    /// The textures due are brought up to date, and the host copies of
+    /// those a list uploads are told what they hold.
     fn refresh_textures(&mut self) {
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
-            return;
+        } else {
+            let _textures = crate::timeline::span("textures brought up to date");
+            // The time counted is the time it took, not the threads' sum.
+            let started = std::time::Instant::now();
+            let before = PREPARING[2].load(Ordering::Relaxed);
+            let due = std::mem::take(&mut self.due);
+            crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+            let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
+            PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         }
-        let _textures = crate::timeline::span("textures brought up to date");
-        // The time counted is the time it took, not the threads' sum.
-        let started = std::time::Instant::now();
-        let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
-        let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
-        PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        self.held.drain(..).for_each(|staging| staging.note_held());
     }
 
     fn flush(&mut self) {
