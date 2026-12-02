@@ -72,6 +72,33 @@ exists (`PATCHED_SERVER=0` uses the system's). Installed Wine prefers its own
 server binary over `WINESERVER`, but connects to a server already running for the
 prefix.
 
+## Optional GE-Proton11-14 write-watch fast path
+
+`wine/0001-ntdll-virtual-fast-watch-ge-proton11-14.patch` is a client-side
+`ntdll` patch for the **prepared** GE-Proton11-14 Wine tree (Wine
+`a47c73f52fd7b2efafc1c560710f3a5099ae51e0`, after GE's patches). It does not
+replace the separate wineserver patch. From the prepared Wine checkout:
+
+```sh
+git apply --check /path/to/victory-linux-nvidia/linux/wine/0001-ntdll-virtual-fast-watch-ge-proton11-14.patch
+git apply /path/to/victory-linux-nvidia/linux/wine/0001-ntdll-virtual-fast-watch-ge-proton11-14.patch
+```
+
+Rebuild the matching 64-bit Unix `ntdll.so` using the GE-Proton11-14 build
+configuration and use it in a private copy of that runtime. Do not mix Wine
+releases. Leave `WINE_VIRTUAL_FAST_WATCH` unset (or set it to `0`) for the
+baseline. On Linux x86-64, `15` enables the measured combination: narrower
+software write-watch resets, early access-fault checks, concurrent readers and
+striped protection changes. Allocating or mapping views can wait longer with
+`15`; compare with the unset control for your workload.
+
+The patch includes the measured candidate's write-watch prerequisite, including
+the explicit open-range flag and the separate `WINE_VIRTUAL_MUTEX_SPIN` and
+`WINE_WRITE_WATCH_WINDOW_KB` switches. The spin and window knobs default to off.
+The benchmark used spin `1000` and window `64`; a nonzero window changes a
+reported dirty page to a "may have changed" result for surrounding pages as
+well. Leave the window unset for exact software dirty-page accounting.
+
 ## Running
 
 ```sh
