@@ -9248,6 +9248,8 @@ impl<'a> Lower<'a> {
                 } else {
                     self.cross_lane(false)?;
                 }
+                let mask = self.s.m.i32(self.wave() - 1);
+                let lane = self.s.m.bin(c, Bin::And, lane, mask);
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -9303,6 +9305,8 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let mask = self.s.m.i32(self.wave() - 1);
+                let lane = self.s.m.bin(c, Bin::And, lane, mask);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
@@ -13397,6 +13401,59 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn readlane_ignores_bits_above_the_guest_wave_width() { check_selector(false); }
+
+    #[test]
+    fn writelane_ignores_bits_above_the_guest_wave_width() { check_selector(true); }
+
+    fn check_selector(writing: bool) {
+            for (wave64, host) in [(false, 32), (true, 64), (true, 32)] {
+                // In the split read case use the single-half path; lane 17 exists.
+                let threads = if wave64 && writing { 64 } else { host };
+                let words = if writing {
+                    [0xD761_0007u32, 2 << 9 | 1, S_ENDPGM] // v_writelane_b32 v7, s1, s2
+                } else {
+                    [0xD760_0007, 2 << 9 | 0x100, S_ENDPGM] // v_readlane_b32 s7, v0, s2
+                };
+                let native = NativeProgram { stage: HwStage::Cs, wave64, vgprs: 16,
+                    layout: vec![], used: vec![],
+                    io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [threads, 1, 1] }),
+                    code: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+                let p = ir::build(&native.code, wave64, 16).unwrap();
+                let st = structure::structure(&p).unwrap();
+                let res = resource::track(&p, &[], native.stage, Some(&st)).unwrap();
+                let io = io::raise(&p, &native).unwrap();
+                let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+                    inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0 };
+                let bad = Default::default();
+                let old = super::TEST_HOST_WAVE.replace(Some(host));
+                let mut l = super::Lower::new(&parts, &bad);
+                super::TEST_HOST_WAVE.set(old);
+                let inst = &p.blocks[0].insts[0];
+                let dest = if writing { ir::Reg::V(7) } else { ir::Reg::S(7) };
+                let lane = if writing && wave64 { 49 } else { 17 };
+                l.wave_base = Some(l.s.m.i32(lane & !(host - 1)));
+                // In this fully active wave the prefix rank is its physical lane.
+                l.wave_rank = Some(l.lane_index());
+                for &(r, v) in &inst.reads {
+                    let x = match r {
+                        ir::Reg::S(1) => l.s.m.i32(99),
+                        ir::Reg::S(2) => l.s.m.i32(lane | if wave64 { 0xc0 } else { 0xe0 }),
+                        ir::Reg::V(0) => l.lane_index(),
+                        _ => l.s.m.i32(0),
+                    };
+                    l.vals.insert(v, super::Val::I32(x));
+                }
+                l.valu_op(inst, None).unwrap();
+                let result = l.i32_of(inst.write(dest).unwrap()).unwrap();
+                let expected = l.s.m.i32(if writing { 99 } else { lane });
+                let correct = l.s.m.cmp(l.cur, super::pred::EQ, result, expected);
+                assert!(l.s.m.lane_predicate(l.s.entry, correct, lane & (host - 1)),
+                    "write={writing} wave64={wave64} host={host} lane={lane}");
+            }
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
