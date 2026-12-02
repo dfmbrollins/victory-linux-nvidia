@@ -3325,6 +3325,29 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
+/// The last submission that reads private memory in place that declares its
+/// writes (`crate::inplace::tracked`) which a title buffer copy of `runs`
+/// writes on the CPU when they are submitted (`Step::Copy`), or anything of
+/// it for a step of ours, whose writes are not known here; 0 for none. On
+/// the console the card ran that submission before the copy; here the
+/// copy's bytes are in the card's memory the moment the CPU puts them.
+fn placed_writes_bound(runs: &[&HostList]) -> u64 {
+    if !crate::inplace::tracked() {
+        return 0;
+    }
+    let mut bound = 0;
+    for list in runs {
+        for step in &list.deferred().copies {
+            bound = bound.max(match step {
+                &Step::Copy(dst, _, len) => crate::shadow::readers_bound(dst as u64, len as u64),
+                Step::Run(_) => crate::shadow::readers_bound(0, u64::MAX),
+                _ => 0,
+            });
+        }
+    }
+    bound
+}
+
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
 /// (`VICTORY_FILL_TITLE=1`; off by default).
@@ -4063,7 +4086,9 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        // (Memory in place: what the flight's shaders wrote is in title
+        // memory already. Its ranges are done with like the others'.)
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4284,6 +4309,8 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+#[cfg(test)]
+mod inplace_track_tests;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6304,6 +6331,20 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
+        // A title buffer copy done on the CPU into private memory in place
+        // is seen by the card at once: first the flights that read it there
+        // land.
+        if late {
+            let bound = placed_writes_bound(runs);
+            let landed = |line: &Line| bound <= FINISHED.load(Ordering::Acquire) || (line.line.is_empty() && !line.settling);
+            if !landed(&line()) {
+                if relay() {
+                    relay_wait(WHY_READ, landed);
+                } else {
+                    self.settle(&mut submitted, WHY_READ);
+                }
+            }
+        }
         // Or the reads are done on the card, behind the flights.
         let own = if late { self.card_steps(runs) } else { None };
         #[cfg(feature = "diagnostics")]
@@ -8930,6 +8971,7 @@ fn wide_textures() -> bool {
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        shadow.bound_now();
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {

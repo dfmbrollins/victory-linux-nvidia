@@ -73,11 +73,9 @@ pub(crate) fn probe_level() -> u8 {
 /// reserved, which the host refuses, and what a view shows changes when
 /// the title maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// Private windows and buffers declare nothing to the flight tracker by
+/// themselves. With asynchronous submissions they are ordinary copies, or
+/// declare their shader writes as a copy does ([`tracked`]).
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -111,6 +109,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Private memory whose shader writes are declared ([`tracked`]).
+    pub(crate) tracked: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,14 +127,47 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, tracked: false })
+}
+
+/// `VICTORY_INPLACE_TRACK=1` (off by default): private title memory in place
+/// ([`level`]) declares what shaders write through it, and so stays in place
+/// with submissions sent to the card without a wait (`crate::host::late`):
+///
+/// - a shader write through it stands in its flight's line, like a copy's
+///   (`crate::shadow::Shadow::gpu_writes`): a step of a later submission
+///   that reads the range on the CPU waits until the flight has landed;
+/// - when the card has run the flight, its landing tells the write watch of
+///   the range (`crate::watch::card_wrote`): the card's stores raise no
+///   fault, and another copy of the same bytes (a title buffer inside a
+///   window, a texture made of them) would keep what it holds;
+/// - a write of ours into it on the CPU (a title buffer copy done at
+///   submission) waits for the flights that read it through the buffer
+///   (`crate::shadow::readers_bound`): the card would see the bytes ahead
+///   of those flights' shaders.
+///
+/// Private memory is shown at one address, so the declared range is all
+/// there is to tell of. Without the switch nothing is declared, and such
+/// memory is copied while submissions run ahead.
+pub(crate) fn tracked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_TRACK").is_some_and(|v| v == "1"))
+}
+
+/// Whether private title memory is in place at `level`: a window outside
+/// buffers from 1, a title buffer from 2; with submissions sent ahead
+/// (`late`) only if its shader writes are declared (`tracked`). Undeclared,
+/// a step of the next submission reads on the CPU what a flight's shaders
+/// have not written yet.
+pub(crate) fn allows_private(level: u8, window: bool, late: bool, tracked: bool) -> bool {
+    (!late || tracked) && level >= if window { 1 } else { 2 }
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
+    if !allows_private(level(), window, crate::host::late(), tracked()) {
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -147,12 +180,26 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
+    // With [`tracked`] the card writes there while nobody waits for it. A
+    // host that keeps a write-watched page read-only until its first write
+    // would open it read-only: every page is written with what it holds
+    // first, and counts as written once more.
+    if tracked() {
+        let at = start as usize & !(K64 - 1);
+        let bytes = (start as usize + (len as usize).max(1)).next_multiple_of(K64) - at;
+        crate::watch::install();
+        // SAFETY: private memory committed whole; a page gone meanwhile fails the call.
+        if !private_whole(at, bytes) || !unsafe { crate::safecopy::touch(at as *mut u8, bytes, 4096) } {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
     match place_part(&host.device, start, len) {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
-            Some(placed)
+            Some(Placed { tracked: tracked(), ..placed })
         }
         Err(None) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -1521,6 +1568,23 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_flight_tests {
+    #[test]
+    fn private_windows_and_buffers_require_synchronous_submissions() {
+        for level in [0, 1, 2, 3] {
+            for window in [false, true] {
+                let asked = level >= if window { 1 } else { 2 };
+                assert!(!super::allows_private(level, window, true, false));
+                assert_eq!(super::allows_private(level, window, false, false), asked);
+                // Declared, they stand in the flights' line as a copy does.
+                assert_eq!(super::allows_private(level, window, true, true), asked);
+                assert_eq!(super::allows_private(level, window, false, true), asked);
+            }
         }
     }
 }

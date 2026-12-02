@@ -2791,6 +2791,34 @@ pub(crate) fn landing(at: usize, len: usize) {
     writing(at, len);
 }
 
+/// The card wrote title memory `[at, at + len)` itself, through a buffer
+/// placed over the title's private memory (`crate::inplace::tracked`), and
+/// has finished (`crate::shadow::Shadow::copy_back_done`). Its stores raised
+/// no fault and the kernel's watch saw none of them. Told as a landing's
+/// bytes are before they go in ([`landing`]); then every page is stored to
+/// with what it holds, as the landing's own store would
+/// (`crate::safecopy::touch`: one locked instruction a page, so a store of
+/// the title's is not lost), which the kernel notes. After the card's bytes
+/// are in, never before: a copy that took a page before them did so with
+/// the number of an asking made before this, and takes it again.
+pub(crate) fn card_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    install();
+    landing(at, len);
+    let first = at / KERNEL_PAGE * KERNEL_PAGE;
+    let end = at.saturating_add(len);
+    // SAFETY: title memory; a page that is gone fails the call, and the
+    // pages behind it are then tried each alone (it has nothing to tell).
+    if !unsafe { crate::safecopy::touch(first as *mut u8, end - first, KERNEL_PAGE) } {
+        for page in (first..end).step_by(KERNEL_PAGE) {
+            // SAFETY: as above.
+            unsafe { crate::safecopy::touch(page as *mut u8, 1, KERNEL_PAGE) };
+        }
+    }
+}
+
 
 /// What shaders wrote went into title memory through another view of the
 /// same pages (`crate::inplace::beside`): `pages` (of 4 KiB, by number)
